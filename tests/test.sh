@@ -80,7 +80,7 @@ config <<EOF
 { "min_free_gb": 100, "target_free_gb": 3, "rules": [ { "path": "$D", "older_than_days": 30 } ] }
 EOF
 # Fake disk: 1 GB free per deleted file.
-# shellcheck disable=SC1090,SC1091,SC2034,SC2329  # sourcing the script to stub free_bytes
+# shellcheck disable=SC1090,SC1091,SC2034,SC2317,SC2329  # sourcing the script to stub free_bytes
 out=$(
     source "$DJ"
     free_bytes() { echo $(( (6 - $(find "$D" -type f | wc -l)) * 1073741824 )); }
