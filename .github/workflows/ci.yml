@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: ShellCheck
+        run: shellcheck -x disk-janitor install.sh tests/test.sh
+      - name: Tests
+        run: bash tests/test.sh
+      - name: Install (user) and smoke test
+        run: |
+          bash install.sh --user
+          ~/.local/bin/disk-janitor version
+          ~/.local/bin/disk-janitor init
+          ~/.local/bin/disk-janitor validate
+          ~/.local/bin/disk-janitor plan
+          ~/.local/bin/disk-janitor check || [ $? -eq 2 ]

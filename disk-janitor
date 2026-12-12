@@ -1,0 +1,416 @@
+#!/usr/bin/env bash
+# disk-janitor — keep disks from filling up by deleting old files according to rules.
+# https://github.com/bala727/disk-janitor
+set -Eeuo pipefail
+
+VERSION=1.0.0
+PROG=disk-janitor
+
+# Never cleaned: these exact folders, and anything beneath the trees.
+PROTECTED_EXACT=(/ /home /var /opt /srv /mnt /media /root /tmp)
+PROTECTED_TREES=(/bin /boot /dev /etc /lib /lib32 /lib64 /libx32 /proc /run /sbin /snap /sys /usr)
+
+if [[ -t 1 ]]; then
+    BOLD=$'\e[1m' DIM=$'\e[2m' RED=$'\e[31m' GREEN=$'\e[32m' YELLOW=$'\e[33m' RESET=$'\e[0m'
+else
+    BOLD='' DIM='' RED='' GREEN='' YELLOW='' RESET=''
+fi
+
+CONFIG=""      # path to the JSON config
+MODE=plan      # plan (preview) or run (delete)
+FORCE=false    # clean even when there is enough free space
+LOG_FILE=""    # set in run mode
+
+# ---------- output -----------------------------------------------------------
+_to_log() {
+    [[ -n $LOG_FILE ]] || return 0
+    printf '%s %s\n' "$(date '+%F %T')" "$*" | sed 's/\x1b\[[0-9;]*m//g' >>"$LOG_FILE"
+}
+log()  { printf '%s\n' "$*"; _to_log "$*"; }
+warn() { printf '%swarning:%s %s\n' "$YELLOW" "$RESET" "$*" >&2; _to_log "warning: $*"; }
+die()  { printf '%serror:%s %s\n' "$RED" "$RESET" "$*" >&2; _to_log "error: $*"; exit 1; }
+
+human() { numfmt --to=iec --suffix=B --format='%.1f' "$1" 2>/dev/null || printf '%sB' "$1"; }
+
+# ---------- disk helpers -----------------------------------------------------
+gb_to_bytes() { awk -v g="$1" 'BEGIN { printf "%.0f", g * 1073741824 }'; }
+free_bytes()  { df -P -B1 -- "$1" | awk 'NR == 2 { print $4 }'; }
+mount_of()    { df -P -- "$1" | awk 'NR == 2 { print $6 }'; }
+
+is_protected() {
+    local p x
+    p=$(realpath -m -- "$1")
+    for x in "${PROTECTED_EXACT[@]}" "$HOME"; do
+        [[ $p == "$x" ]] && return 0
+    done
+    for x in "${PROTECTED_TREES[@]}"; do
+        [[ $p == "$x" || $p == "$x"/* ]] && return 0
+    done
+    return 1
+}
+
+# is_kept <relative path> <keep entries...>: true if any path component matches a keep entry.
+is_kept() {
+    local rel="/$1/" k
+    shift
+    for k in "$@"; do
+        [[ $rel == *"/$k/"* ]] && return 0
+    done
+    return 1
+}
+
+# ---------- config -----------------------------------------------------------
+default_config_path() {
+    if [[ $EUID -eq 0 ]]; then echo /etc/disk-janitor/config.json
+    else echo "${XDG_CONFIG_HOME:-$HOME/.config}/disk-janitor/config.json"; fi
+}
+
+find_config() {
+    local c
+    for c in "$CONFIG" "${DISK_JANITOR_CONFIG:-}" \
+             "${XDG_CONFIG_HOME:-$HOME/.config}/disk-janitor/config.json" /etc/disk-janitor/config.json; do
+        if [[ -n $c && -f $c ]]; then CONFIG=$(realpath -- "$c"); return 0; fi
+    done
+    die "No config found. Create one with '$PROG init' or pass --config FILE."
+}
+
+cfg() { jq -r "$@" "$CONFIG"; }
+
+# Print one line per problem in the config; prints nothing when it is valid.
+config_errors() {
+    jq -r '
+      def err($m): "rule \(.i) (\(.r.name // .r.path // "unnamed")): \($m)";
+      def num_or_null($k): (.[$k] == null) or (.[$k] | type == "number" and . >= 0);
+      (if num_or_null("min_free_gb")       | not then "\"min_free_gb\" must be a number >= 0" else empty end),
+      (if num_or_null("target_free_gb")    | not then "\"target_free_gb\" must be a number >= 0" else empty end),
+      (if num_or_null("warn_used_percent") | not then "\"warn_used_percent\" must be a number" else empty end),
+      (if (.rules | type) != "array" or (.rules | length) == 0
+       then "\"rules\" must be a non-empty list"
+       else .rules | to_entries[] | {i: (.key + 1), r: .value}
+         | (if (.r.path | type) != "string" or .r.path == "" then err("\"path\" is required") else empty end),
+           (if (.r.type // "files") | IN("files", "dirs") | not then err("\"type\" must be \"files\" or \"dirs\"") else empty end),
+           (if (.r.older_than_days | type) != "number" or .r.older_than_days < 0 then err("\"older_than_days\" must be a number >= 0") else empty end),
+           (if (.r.depth // 1 | type) != "number" or (.r.depth // 1) < 1 then err("\"depth\" must be a number >= 1") else empty end),
+           (if (.r.keep // [] | type) != "array" then err("\"keep\" must be a list of folder names") else empty end),
+           (if (.r.pattern // "" | type) != "string" then err("\"pattern\" must be a string such as \"*.log\"") else empty end)
+       end)
+    ' "$CONFIG" 2>&1 || true
+}
+
+load_config() {
+    find_config
+    jq empty "$CONFIG" 2>/dev/null || die "$CONFIG is not valid JSON: $(jq empty "$CONFIG" 2>&1 | head -1)"
+    local errors
+    errors=$(config_errors)
+    [[ -z $errors ]] || die "Problems in $CONFIG:"$'\n'"$errors"
+}
+
+# ---------- cleaning ---------------------------------------------------------
+# Candidates in a folder for the current rule, oldest first, as "epoch<TAB>path" NUL-separated.
+list_candidates() {
+    local dir=$1 minutes
+    minutes=$(awk -v d="$R_DAYS" 'BEGIN { printf "%d", d * 1440 }')
+    local -a args=("$dir" -xdev)
+    if [[ $R_TYPE == dirs ]]; then
+        args+=(-mindepth "$R_DEPTH" -maxdepth "$R_DEPTH" -type d)
+    else
+        args+=(-mindepth 1 -type f)
+        [[ -n $R_PATTERN ]] && args+=(-name "$R_PATTERN")
+    fi
+    args+=(-mmin "+$minutes" -printf '%T@\t%p\0')
+    find "${args[@]}" 2>/dev/null | sort -z -n
+}
+
+delete_item() {
+    local -a pre=()
+    if [[ $THROTTLE == true ]]; then
+        command -v ionice >/dev/null && pre+=(ionice -c3)
+        pre+=(nice -n19)
+    fi
+    if [[ -d $1 && ! -L $1 ]]; then
+        "${pre[@]}" rm -rf --one-file-system -- "$1"
+    else
+        "${pre[@]}" rm -f -- "$1"
+    fi
+}
+
+clean_dir() {
+    local dir=$1 free min_b target_b
+    free=$(free_bytes "$dir")
+    min_b=$(gb_to_bytes "$R_MIN")
+    target_b=$(gb_to_bytes "$R_TARGET")
+    log "  ${BOLD}$dir${RESET}  ${DIM}free $(human "$free") on $(mount_of "$dir")${RESET}"
+
+    if [[ $FORCE != true ]] && (( min_b > 0 && free >= min_b )); then
+        log "    ${GREEN}enough free space${RESET} (cleans only below ${R_MIN} GB) — nothing to do"
+        return 0
+    fi
+
+    local count=0 bytes=0 ts item rel size day verb
+    [[ $MODE == plan ]] && verb="would delete" || verb="deleted"
+    while IFS=$'\t' read -r -d '' ts item; do
+        rel=${item#"$dir"/}
+        if (( ${#R_KEEP[@]} > 0 )) && is_kept "$rel" "${R_KEEP[@]}"; then continue; fi
+
+        if (( target_b > 0 )); then
+            local now
+            if [[ $MODE == plan ]]; then now=$((free + bytes)); else now=$(free_bytes "$dir"); fi
+            if (( now >= target_b )); then
+                log "    ${GREEN}target of ${R_TARGET} GB free reached${RESET} — stopping"
+                break
+            fi
+        fi
+
+        size=$(du -sb -- "$item" 2>/dev/null | cut -f1) || size=0
+        size=${size:-0}
+        day=$(date -d "@${ts%.*}" +%F)
+        if [[ $MODE == run ]] && ! delete_item "$item"; then
+            warn "could not delete $item"
+            continue
+        fi
+        log "    $verb  ${DIM}$day${RESET}  $(printf '%8s' "$(human "$size")")  $item"
+        count=$((count + 1))
+        bytes=$((bytes + size))
+    done < <(list_candidates "$dir")
+
+    if (( count == 0 )); then
+        log "    nothing older than ${R_DAYS} days"
+    else
+        local done_verb="deleted"; [[ $MODE == plan ]] && done_verb="would be deleted"
+        log "    ${BOLD}$count item(s), $(human "$bytes") $done_verb${RESET}"
+    fi
+    TOTAL_COUNT=$((TOTAL_COUNT + count))
+    TOTAL_BYTES=$((TOTAL_BYTES + bytes))
+}
+
+# shellcheck disable=SC2016,SC2088  # $i is a jq variable; "~/" is matched literally
+process_rule() {
+    local i=$1 n
+    R_NAME=$(cfg --argjson i "$i" '.rules[$i].name // ""')
+    R_PATH=$(cfg --argjson i "$i" '.rules[$i].path')
+    R_TYPE=$(cfg --argjson i "$i" '.rules[$i].type // "files"')
+    R_DAYS=$(cfg --argjson i "$i" '.rules[$i].older_than_days')
+    R_DEPTH=$(cfg --argjson i "$i" '.rules[$i].depth // 1')
+    R_PATTERN=$(cfg --argjson i "$i" '.rules[$i].pattern // ""')
+    R_MIN=$(cfg --argjson i "$i" '.rules[$i].min_free_gb // .min_free_gb // 0')
+    R_TARGET=$(cfg --argjson i "$i" '.rules[$i].target_free_gb // .target_free_gb // 0')
+    mapfile -t R_KEEP < <(cfg --argjson i "$i" '.rules[$i].keep // [] | .[]')
+    [[ $R_PATH == "~/"* ]] && R_PATH="$HOME/${R_PATH#"~/"}"
+
+    n=$(cfg '.rules | length')
+    local what="files"
+    [[ $R_TYPE == dirs ]] && what="folders at depth $R_DEPTH"
+    [[ -n $R_PATTERN ]] && what="$what matching $R_PATTERN"
+    log ""
+    log "${BOLD}[$((i + 1))/$n] ${R_NAME:-$R_PATH}${RESET}  ${DIM}$what older than $R_DAYS days${RESET}"
+
+    local dir matched=false
+    while IFS= read -r dir; do
+        matched=true
+        if [[ ! -d $dir ]]; then warn "not a folder, skipped: $dir"; continue; fi
+        if is_protected "$dir"; then warn "refusing to clean protected folder: $dir"; continue; fi
+        clean_dir "$dir"
+    done < <(compgen -G "$R_PATH" || true)
+    $matched || log "  ${DIM}no folder matches $R_PATH — skipped${RESET}"
+}
+
+cmd_clean() {
+    load_config
+    THROTTLE=$(cfg '.throttle // false')
+    TOTAL_COUNT=0 TOTAL_BYTES=0
+
+    if [[ $MODE == run ]]; then
+        local log_dir
+        if [[ $EUID -eq 0 ]]; then log_dir=/var/log; else log_dir=${XDG_STATE_HOME:-$HOME/.local/state}/disk-janitor; fi
+        LOG_FILE=$(cfg ".log_file // \"$log_dir/disk-janitor.log\"")
+        mkdir -p "$(dirname "$LOG_FILE")"
+        # Only one run at a time (cron + manual run).
+        exec 9>"${XDG_RUNTIME_DIR:-/tmp}/disk-janitor-$EUID.lock"
+        flock -n 9 || die "another disk-janitor run is in progress"
+        log "=== disk-janitor run (config: $CONFIG) ==="
+    else
+        log "${YELLOW}Preview — nothing is deleted. Use '$PROG run' to clean.${RESET}"
+        log "${DIM}config: $CONFIG${RESET}"
+    fi
+
+    local i n
+    n=$(cfg '.rules | length')
+    for ((i = 0; i < n; i++)); do process_rule "$i"; done
+
+    log ""
+    if [[ $MODE == plan ]]; then
+        log "${BOLD}Total: $TOTAL_COUNT item(s), $(human "$TOTAL_BYTES") would be deleted.${RESET}"
+    else
+        log "${BOLD}Total: $TOTAL_COUNT item(s), $(human "$TOTAL_BYTES") deleted.${RESET}"
+        log "Log: $LOG_FILE"
+    fi
+}
+
+# ---------- check ------------------------------------------------------------
+cmd_check() {
+    local notify=false threshold=85
+    [[ ${1:-} == --notify ]] && notify=true
+    if CONFIG_FOUND=$( (find_config && echo "$CONFIG") 2>/dev/null ); then
+        CONFIG=$CONFIG_FOUND
+        threshold=$(cfg '.warn_used_percent // 85')
+    fi
+
+    local -a alerts=()
+    local target size used avail pcent mark
+    printf '%s%-28s %9s %9s %9s %5s%s\n' "$BOLD" MOUNT SIZE USED FREE USE% "$RESET"
+    while read -r size used avail pcent target; do
+        pcent=${pcent%\%}
+        mark=""
+        if (( pcent >= threshold )); then
+            mark="  ${RED}⚠ over ${threshold}%${RESET}"
+            alerts+=("$target is ${pcent}% full ($(human "$avail") free)")
+        fi
+        printf '%-28s %9s %9s %9s %4s%%%s\n' "$target" "$(human "$size")" "$(human "$used")" "$(human "$avail")" "$pcent" "$mark"
+    done < <(df -B1 --output=size,used,avail,pcent,target \
+                -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x fuse.snapfuse 2>/dev/null | tail -n +2)
+
+    if (( ${#alerts[@]} == 0 )); then
+        echo; echo "${GREEN}All disks are below ${threshold}% used.${RESET}"
+        return 0
+    fi
+    if [[ $notify == true ]]; then
+        local msg
+        msg=$(printf '%s\n' "${alerts[@]}")
+        if command -v notify-send >/dev/null; then notify-send -u critical "Disk almost full" "$msg"
+        elif command -v zenity >/dev/null; then zenity --warning --title="Disk almost full" --text="$msg" 2>/dev/null || true
+        fi
+    fi
+    return 2
+}
+
+# ---------- scheduling -------------------------------------------------------
+CRON_TAG="# disk-janitor"
+
+cmd_schedule() {
+    local at=${1:-}
+    [[ $at =~ ^([01][0-9]|2[0-3]):([0-5][0-9])$ ]] || die "Usage: $PROG schedule HH:MM   (24-hour time, e.g. 02:30)"
+    command -v crontab >/dev/null || die "crontab not found — install cron first (sudo apt install cron)."
+    load_config
+    local hour=$((10#${BASH_REMATCH[1]})) minute=$((10#${BASH_REMATCH[2]})) self job
+    self=$(realpath -- "${BASH_SOURCE[0]}")
+    job="$minute $hour * * * '$self' run --config '$CONFIG' >/dev/null 2>&1 $CRON_TAG"
+    { crontab -l 2>/dev/null | grep -vF "$CRON_TAG" || true; echo "$job"; } | crontab -
+    echo "${GREEN}Scheduled${RESET}: daily at $at → $self run --config $CONFIG"
+    echo "Remove with: $PROG unschedule"
+}
+
+cmd_unschedule() {
+    command -v crontab >/dev/null || die "crontab not found."
+    if crontab -l 2>/dev/null | grep -qF "$CRON_TAG"; then
+        { crontab -l 2>/dev/null | grep -vF "$CRON_TAG" || true; } | crontab -
+        echo "Removed the scheduled disk-janitor job."
+    else
+        echo "No disk-janitor job is scheduled."
+    fi
+}
+
+# ---------- init -------------------------------------------------------------
+example_config() {
+    cat <<'EOF'
+{
+  "min_free_gb": 20,
+  "target_free_gb": 30,
+  "warn_used_percent": 85,
+  "throttle": false,
+  "rules": [
+    {
+      "name": "Old application logs",
+      "path": "/srv/myapp/logs",
+      "type": "files",
+      "pattern": "*.log",
+      "older_than_days": 30
+    },
+    {
+      "name": "Image batches (line/batch/...)",
+      "path": "/data/v*/images",
+      "type": "dirs",
+      "depth": 3,
+      "older_than_days": 7,
+      "keep": ["filewatch"]
+    },
+    {
+      "name": "CCTV recordings",
+      "path": "/data/cctv/recordings",
+      "type": "files",
+      "older_than_days": 3,
+      "min_free_gb": 0
+    }
+  ]
+}
+EOF
+}
+
+cmd_init() {
+    local dest=${CONFIG:-$(default_config_path)}
+    [[ -e $dest ]] && die "$dest already exists — edit it, or pass --config to write elsewhere."
+    mkdir -p "$(dirname "$dest")"
+    example_config >"$dest"
+    echo "Created ${BOLD}$dest${RESET}. Edit the rules, then preview with: $PROG plan"
+}
+
+# ---------- main -------------------------------------------------------------
+usage() {
+    cat <<EOF
+$PROG $VERSION — free disk space by deleting old files according to rules.
+
+Usage: $PROG <command> [options]
+
+Commands:
+  plan              Preview what would be deleted (default; deletes nothing)
+  run               Delete old files/folders (only where free space is low)
+  check [--notify]  Show disk usage; exit 2 and optionally notify if any disk is too full
+  init              Write an example config to edit
+  validate          Check the config for mistakes
+  schedule HH:MM    Run '$PROG run' daily at HH:MM via cron
+  unschedule        Remove the scheduled job
+  version           Print the version
+
+Options:
+  -c, --config FILE  Config file (default: ~/.config/disk-janitor/config.json,
+                     then /etc/disk-janitor/config.json)
+  -f, --force        Clean even if there is enough free space
+  -h, --help         Show this help
+EOF
+}
+
+main() {
+    local cmd=plan
+    if [[ $# -gt 0 && $1 != -* ]]; then cmd=$1; shift; fi
+    local -a rest=()
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -c|--config) [[ $# -ge 2 ]] || die "--config needs a file"; CONFIG=$2; shift ;;
+            -f|--force)  FORCE=true ;;
+            -h|--help)   usage; exit 0 ;;
+            *)           rest+=("$1") ;;
+        esac
+        shift
+    done
+    set -- "${rest[@]}"
+
+    for tool in jq find df numfmt flock; do
+        command -v "$tool" >/dev/null || die "'$tool' is required (sudo apt install jq coreutils findutils util-linux)."
+    done
+
+    case $cmd in
+        plan)       MODE=plan; cmd_clean ;;
+        run)        MODE=run;  cmd_clean ;;
+        check)      cmd_check "$@" ;;
+        init)       cmd_init ;;
+        validate)   load_config; echo "${GREEN}$CONFIG is valid${RESET} ($(cfg '.rules | length') rules)" ;;
+        schedule)   cmd_schedule "$@" ;;
+        unschedule) cmd_unschedule ;;
+        version)    echo "$PROG $VERSION" ;;
+        help)       usage ;;
+        *)          usage >&2; die "unknown command '$cmd'" ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
